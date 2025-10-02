@@ -1,192 +1,262 @@
-use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-mod schedule;
+use bevy::ecs::relationship::RelationshipSourceCollection;
 use bevy::prelude::*;
+use bevy::core_pipeline::core_2d::Camera2d;
 use bevy::dev_tools::fps_overlay::FpsOverlayPlugin;
-use bevy_egui::{egui, EguiContexts, EguiPlugin, EguiPrimaryContextPass, EguiStartupSet};
-use walkers::{HttpTiles, Map, MapMemory, sources::OpenStreetMap, lon_lat, lat_lon};
-use walkers::{
-    Plugin as MapPlugin, Projector,
+use bevy::window::{PrimaryWindow, Window};
+use bevy_pancam::{PanCamPlugin, PanCam};
+use bevy_slippy_tiles::{
+    world_coords_to_world_pixel, world_pixel_to_world_coords, Coordinates,
+    DownloadSlippyTilesEvent, MapTile, Radius, SlippyTilesPlugin, SlippyTilesSettings, TileSize,
+    ZoomLevel,
 };
-use crate::schedule::{SchedulePlugin, StopFacility, Departure};
+const LATITUDE: f64 = 52.455040534960574;
+const LONGITUDE: f64 = 13.509400840651349;
 
-struct StopsMapPlugin<F>
-where
-    F: Fn(Entity) + Send + Sync + 'static,
-{
-    stop_positions: Vec<(Entity, StopFacility)>,
-    on_stop_click: F,
+#[derive(Resource)]
+struct CurrentZoom {
+    level: ZoomLevel,
+    changed: bool,       // Track if zoom level has changed
+    last_zoom_time: f32, // Time of last zoom operation
 }
 
-impl<F> MapPlugin for StopsMapPlugin<F>
-where
-    F: Fn(Entity) + Send + Sync + 'static,
-{
-    fn run(
-        self: Box<Self>,
-        ui: &mut egui::Ui,
-        _response: &egui::Response,
-        projector: &Projector,
-        _map_memory: &MapMemory,
-    ) {
-        for (stop_entity, stop) in &self.stop_positions {
-            let screen_pos = projector.project(lon_lat(stop.lon.unwrap_or(0.0), stop.lat.unwrap_or(0.0)));
-            let rect = egui::Rect::from_center_size(screen_pos.to_pos2(), egui::Vec2::splat(20.0));
-            let button = egui::Button::new("🚉").min_size(egui::Vec2::splat(20.0));
-            let response = ui.put(rect, button);
-            if response.clicked() {
-                (self.on_stop_click)(stop_entity.clone());
+impl Default for CurrentZoom {
+    fn default() -> Self {
+        Self {
+            level: ZoomLevel::L12,
+            changed: false,
+            last_zoom_time: 0.0,
+        }
+    }
+}
+
+#[derive(Component)]
+struct TileBorder;
+
+
+fn setup(
+    mut commands: Commands,
+    mut download_slippy_tile_events: EventWriter<DownloadSlippyTilesEvent>,
+    current_zoom: Res<CurrentZoom>,
+) {
+    commands.spawn((
+        Camera2d,
+        PanCam::default(),
+    ));
+
+    let slippy_tile_event = DownloadSlippyTilesEvent {
+        tile_size: TileSize::Normal,
+        zoom_level: current_zoom.level,
+        coordinates: Coordinates::from_latitude_longitude(LATITUDE, LONGITUDE),
+        radius: Radius(10),
+        use_cache: true,
+    };
+    download_slippy_tile_events.write(slippy_tile_event);
+
+    commands.spawn((
+        Text::new("Debug Info\nZoom Level: \n Scale: \nCoords: "),
+        Node {
+            position_type: PositionType::Absolute,
+            top: Val::Px(5.0),
+            right: Val::Px(5.0),
+            ..default()
+        },
+        TextShadow::default(),
+        TextLayout::new_with_justify(JustifyText::Right),
+        DebugText
+    ));
+
+}
+
+fn update(
+    mut commands: Commands,
+    query: Query<(&PanCam, &Transform, &Projection), With<Camera2d>>,
+    mut tile_query: Query<Entity, With<MapTile>>,
+    mut current_zoom: ResMut<CurrentZoom>,
+    mut download_slippy_tile_events: EventWriter<DownloadSlippyTilesEvent>,
+    settings: Res<SlippyTilesSettings>,
+) {
+    for (pan_cam, transform, projection) in query.iter() {
+
+        match projection {
+            Projection::Orthographic(ortho) => {
+                let scale = ortho.scale;
+                let new_zoom = ((-scale.log2() + 8.0).round() as i32).clamp(4, 19);
+                if new_zoom != current_zoom.level.to_u8() as i32 {
+                    current_zoom.level = ZoomLevel::try_from(new_zoom as u8).unwrap_or(ZoomLevel::L19);
+                    current_zoom.changed = true;
+                    current_zoom.last_zoom_time = 0.0;
+                }
             }
-        };
-    }
-}
-
-#[derive(Component)]
-struct StationDetails {
-    station: Option<Entity>,
-}
-
-#[derive(Event)]
-struct StationClickedEvent(Entity);
-
-#[derive(Component)]
-struct MapMemoryComponent {
-    map_memory: MapMemory,
-}
-
-#[derive(Component)]
-struct MapTiles {
-    tiles: HttpTiles,
-}
-
-
-fn setup_camera(mut commands: Commands) {
-    commands.spawn((
-        Camera2d::default(),
-    ));
-}
-
-fn setup_map(contexts: EguiContexts, mut commands: Commands) {
-    let egui_ctx = contexts.ctx().expect("Failed to get Egui context").clone();
-    let tiles = HttpTiles::new(OpenStreetMap, egui_ctx);
-    let map_memory = MapMemory::default();
-
-    commands.spawn((
-        MapMemoryComponent { map_memory },
-        MapTiles { tiles },
-    ));
-
-    commands.spawn(
-        StationDetails { station: None }
-    );
-}
-
-fn map_ui(
-    contexts: EguiContexts,
-    mut query: Query<(&mut MapTiles, &mut MapMemoryComponent)>,
-    stop_query: Query<(Entity, &StopFacility)>,
-    mut ev_station_clicked: EventWriter<StationClickedEvent>,
-) {
-    let egui_ctx = contexts.ctx().expect("Failed to get Egui context");
-    let clicked_events = Arc::new(Mutex::new(Vec::new()));
-    let clicked_events_for_closure = Arc::clone(&clicked_events);
-    egui::CentralPanel::default().show(egui_ctx, |ui| {
-        if let Ok((mut map_tiles, mut map_memory)) = query.single_mut() {
-            let mut map = Map::new(
-                Some(&mut map_tiles.tiles),
-                &mut map_memory.map_memory,
-                lat_lon(52.455040534960574, 13.509400840651349)
-            ).with_plugin(StopsMapPlugin {
-                stop_positions: stop_query.iter().map(|(e, s)| (e, s.clone())).collect(),
-                on_stop_click: move |entity| {
-                    clicked_events_for_closure.lock().unwrap().push(entity);
-                },
-            });
-
-            let _response = map.show(ui, |_, _, _| {
-                
-            });
+            _ => {}
         }
-    });
-    for entity in clicked_events.lock().unwrap().iter() {
-        ev_station_clicked.write(StationClickedEvent(*entity));
-    }
-}
-
-fn on_station_clicked(
-    mut ev_station_clicked: EventReader<StationClickedEvent>,
-    mut query: Query<&mut StationDetails>,
-) {
-    for event in ev_station_clicked.read() {
-        if let Ok(mut station_details) = query.single_mut() {
-            station_details.station = Some(event.0);
-        }
-    }
-}
-
-fn departure_board(
-    mut contexts: EguiContexts,
-    mut station_details_query: Query<&mut StationDetails>,
-    stop_query: Query<&StopFacility>,
-    departure_query: Query<&Departure>,
-) {
-    if let Ok(station_details) = station_details_query.single() {
-        if let Some(station_entity) = station_details.station {
-            let ctx = contexts.ctx_mut().unwrap();
-            if let Ok(station) = stop_query.get(station_entity) {
-                egui::SidePanel::right("departure_board")
-                    .resizable(true)
-                    .default_width(300.0)
-                    .show(ctx, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(format!("Departures for station:\n{}", station.name.clone().unwrap_or("Unnamed".to_string())));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Max), |ui| {
-                                if ui.button("❌").clicked() {
-                                    // Clear selected station
-                                    if let Ok(mut station_details) = station_details_query.single_mut() {
-                                        station_details.station = None;
-                                    }
-                                }
-                            });
-                        });
-                        ui.separator();
-
-                        let mut departures: Vec<&Departure> = station.departures.iter().filter_map(|e| departure_query.get(*e).ok()).collect();
-                        departures.sort_by_key(|d| d.departure_time);
-                        
-                        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                            for departure in &departures {
-                                ui.horizontal(|ui| {
-                                    if let Some(dep_time) = departure.departure_time {
-                                        ui.label(format!("{}", dep_time.format("%H:%M:%S")));
-                                    } else {
-                                        ui.label("unknown time");
-                                    }
-                                    ui.add_space(8.0);
-                                    ui.label(format!("{} -> {}", departure.line_name, departure.route_headsign));
-                                });
-                            }
-                        });
-                    });
+        if current_zoom.changed {
+            current_zoom.last_zoom_time += 1.0 / 60.0; // Assuming 60 FPS, adjust as needed
+            if current_zoom.last_zoom_time >= 0.2 { // 200 ms delay
+                let transform_pos = vec2(transform.translation.x, transform.translation.y);
+                let (ref_x, ref_y) = world_coords_to_world_pixel(
+                                &bevy_slippy_tiles::LatitudeLongitudeCoordinates {
+                                    latitude: settings.reference_latitude,
+                                    longitude: settings.reference_longitude,
+                                },
+                                TileSize::Normal,
+                                current_zoom.level,
+                            );
+                let offset = settings
+                    .transform_offset
+                    .map_or(Vec3::ZERO, |t| t.translation);
+                let adjusted_position = transform_pos + offset.truncate();
+                let world_coords = world_pixel_to_world_coords(
+                    adjusted_position.x as f64 + ref_x,
+                    adjusted_position.y as f64 + ref_y,
+                    TileSize::Normal,
+                    current_zoom.level,
+                );
+                // Clear existing tiles
+                for entity in tile_query.iter_mut() {
+                    commands.entity(entity).despawn();
+                }
+                let slippy_tile_event = DownloadSlippyTilesEvent {
+                    tile_size: TileSize::Normal,
+                    zoom_level: current_zoom.level,
+                    coordinates: Coordinates::from_latitude_longitude(world_coords.latitude, world_coords.longitude),
+                    radius: Radius(10),
+                    use_cache: true,
+                };
+                download_slippy_tile_events.write(slippy_tile_event);
+                current_zoom.changed = false; // Reset change flag after processing
             }
         }
     }
 }
+
+fn update_debug_text(
+    query: Query<(&PanCam, &Camera, &Transform, &Projection, &GlobalTransform), With<Camera2d>>,
+    q_window: Query<&Window, With<PrimaryWindow>>,
+    mut text_query: Query<&mut Text, With<DebugText>>,
+    current_zoom: Res<CurrentZoom>,
+    settings: Res<SlippyTilesSettings>,
+) {
+    let window = q_window.single();
+    let cursor = window.expect("window error").cursor_position().unwrap_or(Vec2::new(-1.0, -1.0));
+    for (pan_cam, camera, transform, projection, global_transform) in query.iter() {
+        let cursor_world_pos = camera.viewport_to_world_2d(global_transform, cursor).unwrap_or(Vec2::new(-1.0, -1.0));
+        let (ref_x, ref_y) = world_coords_to_world_pixel(
+                        &bevy_slippy_tiles::LatitudeLongitudeCoordinates {
+                            latitude: settings.reference_latitude,
+                            longitude: settings.reference_longitude,
+                        },
+                        TileSize::Normal,
+                        current_zoom.level,
+                    );
+        let offset = settings
+            .transform_offset
+            .map_or(Vec3::ZERO, |t| t.translation);
+        let adjusted_position = cursor_world_pos + offset.truncate();
+        let world_coords = world_pixel_to_world_coords(
+            adjusted_position.x as f64 + ref_x,
+            adjusted_position.y as f64 + ref_y,
+            TileSize::Normal,
+            current_zoom.level,
+        );
+
+        for mut text in text_query.iter_mut() {
+            let scale = match projection {
+                Projection::Orthographic(ortho) => ortho.scale,
+                _ => f32::NAN,
+            };
+            text.0 = format!(
+                "Debug Info\nZoom Level: {}\nScale: {:.2}\ncursor Coords: ({:.3}, {:.3})\ntransform: ({:.3}, {:.3})\ncursor: ({:.3}, {:.3})",
+                current_zoom.level.to_u8(),
+                scale,
+                world_coords.latitude,
+                world_coords.longitude,
+                transform.translation.x,
+                transform.translation.y,
+                cursor_world_pos.x,
+                cursor_world_pos.y
+            );
+        }
+    }
+}
+
+fn draw_tile_borders(
+    mut commands: Commands,
+    query: Query<(&MapTile, &Transform)>,
+    border_query: Query<Entity, With<TileBorder>>,
+) {
+    // Clear existing borders
+    for entity in border_query.iter() {
+        commands.entity(entity).despawn();
+    }
+    for (_map_tile, transform) in query.iter() {
+        let size = 256.0; // Assuming tile size is 256x256 pixels
+        let half_size = size / 2.0;
+        commands.spawn((
+            Sprite {
+                color: Color::linear_rgb(1.0, 0.0, 0.0),
+                custom_size: Some(Vec2::new(size, 2.0)),
+                ..Default::default()
+            },
+            Transform::from_xyz(transform.translation.x, transform.translation.y + half_size, 1.0),
+            TileBorder
+        ));
+        commands.spawn((
+            Sprite {
+                color: Color::linear_rgb(1.0, 0.0, 0.0),
+                custom_size: Some(Vec2::new(size, 2.0)),
+                ..Default::default()
+            },
+            Transform::from_xyz(transform.translation.x, transform.translation.y - half_size, 1.0),
+            TileBorder
+        ));
+        commands.spawn((
+            Sprite {
+                color: Color::linear_rgb(1.0, 0.0, 0.0),
+                custom_size: Some(Vec2::new(2.0, size)),
+                ..Default::default()
+            },
+            Transform::from_xyz(transform.translation.x + half_size, transform.translation.y, 1.0),
+            TileBorder
+        ));
+        commands.spawn((
+            Sprite {
+                color: Color::linear_rgb(1.0, 0.0, 0.0),
+                custom_size: Some(Vec2::new(2.0, size)),
+                ..Default::default()
+            },
+            Transform::from_xyz(transform.translation.x - half_size, transform.translation.y, 1.0),
+            TileBorder
+        ));
+    }
+}
+
+
+#[derive(Component)]
+struct DebugText;
 
 
 
 fn main() {
     App::new()
         // Configure settings with defaults
+        .insert_resource(SlippyTilesSettings {
+            endpoint: "https://tile.openstreetmap.org".into(),
+            reference_latitude: LATITUDE,
+            reference_longitude: LONGITUDE,
+            max_concurrent_downloads: 25, // Increased to handle zoom changes better
+            rate_limit_window: Duration::from_millis(50),
+            ..Default::default()
+        })
+        .init_resource::<CurrentZoom>()
         .add_plugins(DefaultPlugins)
-        .add_plugins(EguiPlugin::default())
+        .add_plugins(SlippyTilesPlugin)
+        .add_plugins(PanCamPlugin::default())
         .add_plugins(FpsOverlayPlugin::default())
-        .add_plugins(SchedulePlugin {path: "schedule.xml".to_string()})
-        .add_systems(PreStartup, setup_camera.before(EguiStartupSet::InitContexts))
-        .add_systems(Startup, setup_map.after(EguiStartupSet::InitContexts))
-        .add_systems(EguiPrimaryContextPass, map_ui)
-        .add_event::<StationClickedEvent>()
-        .add_systems(Update, on_station_clicked)
-        .add_systems(EguiPrimaryContextPass, departure_board)
+        .add_systems(Startup, setup)
+        .add_systems(Update, update)
+        .add_systems(Update, update_debug_text)
+        .add_systems(Update, draw_tile_borders)
         .run();
 }

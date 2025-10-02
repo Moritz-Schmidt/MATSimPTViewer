@@ -6,6 +6,8 @@ edition = "2024"
 [dependencies]
 bevy = {version = "0.16.1", features = ["bevy_dev_tools", "dynamic_linking"]}
 bevy_egui = { version = "0.36.0", features = ["immutable_ctx"] }
+bevy_pancam = "0.18.0"
+bevy_slippy_tiles = "0.9.0"
 chrono = "0.4.42"
 proj = "0.31.0"
 quick-xml = { version = "0.38.3", features = ["serialize"] }
